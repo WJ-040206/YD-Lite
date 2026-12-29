@@ -1,0 +1,11 @@
+# MPDet26 依赖（YOLO26 基线）
+# 核心：ultralytics 8.4.x（含 YOLO26）；解析器按该版本 vendored，升级需回归检查
+torch>=2.2
+torchvision>=0.17
+ultralytics==8.4.118
+opencv-python>=4.8
+numpy>=1.24
+PyYAML>=6.0
+
+# 可选：MotionMamba26 的 Mamba 后端（仅 CUDA；缺失时自动退化纯卷积，不影响训练）
+# mamba-ssm>=2.2 ; sys_platform != 'win32'

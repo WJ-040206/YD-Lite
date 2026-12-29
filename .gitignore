@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+
+# Training artifacts
+runs/
+*.engine
+*.trt
+*.onnx.data
+wandb/
+*.log
+
+# Datasets (download separately)
+data/
+datasets/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

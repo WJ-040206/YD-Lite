@@ -1,0 +1,35 @@
+import sys, torch, json, time
+import tensorrt as trt
+logger = trt.Logger(trt.Logger.ERROR)
+b = trt.Builder(logger)
+net = b.create_network()
+ps = trt.OnnxParser(net, logger)
+ps.parse(open('runs/quant/prune_M/prune_M.onnx','rb').read())
+cfg = b.create_builder_config()
+cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4<<30)
+cfg.set_flag(trt.BuilderFlag.FP16)
+cfg.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+t0=time.time()
+eb = b.build_serialized_network(net, cfg)
+print('构建耗时', round(time.time()-t0), 's', flush=True)
+open('runs/quant/prune_M/prune_M_fp16_prof.engine','wb').write(eb)
+rt = trt.Runtime(logger)
+eng = rt.deserialize_cuda_engine(eb)
+ctx = eng.create_execution_context()
+d_in = torch.randn(1,7,640,640, device='cuda')
+d_out = torch.empty(1,300,6, device='cuda')
+ctx.set_tensor_address('img7', int(d_in.data_ptr()))
+ctx.set_tensor_address('dets', int(d_out.data_ptr()))
+st = torch.cuda.current_stream().cuda_stream
+for _ in range(20): ctx.execute_async_v3(st)
+torch.cuda.synchronize(); t0=time.perf_counter()
+for _ in range(200): ctx.execute_async_v3(st)
+torch.cuda.synchronize()
+print('新引擎纯执行:', round((time.perf_counter()-t0)/200*1000,2), 'ms', flush=True)
+insp = eng.create_engine_inspector(); insp.execution_context = ctx
+ctx.execute_async_v3(st); torch.cuda.synchronize()
+info = json.loads(insp.get_engine_information(trt.LayerInformationFormat.JSON))
+rows = [(L.get('TimeMs',0), L.get('Name','')[:70]) for L in info['Layers'] if isinstance(L,dict) and L.get('TimeMs')]
+rows.sort(reverse=True)
+print('层数:', len(rows), '总TimeMs:', round(sum(r[0] for r in rows),2))
+for t,n in rows[:12]: print(f'{t:8.3f}ms {n}')

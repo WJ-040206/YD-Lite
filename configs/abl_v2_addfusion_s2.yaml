@@ -1,0 +1,108 @@
+# 消融实验: A2 无 MEM-Fusion（逐元素相加融合）
+# 基线配置: configs/mpdet26_paired.yaml（完整模型 mAP@0.5=0.8477）
+# ==============================================================================
+# MPDet26 全部超参数配置（YOLO26 基线 + MPDet 半监督创新）
+# ==============================================================================
+
+# ---------- 数据 ----------
+data:
+  root: /path/to/datasets/TMRGBT-U2U   # 数据集根目录（含 splits/ 与 motion_cache/）
+  imgsz: 640
+  nc: 1
+  names: [drones]
+  label_ratio: 0.1        # 标注比例模拟：0.1 / 0.3 / 0.5 / 1.0（按序列整段抽取）
+  seed: 2                 # 抽样随机种子（实验矩阵 ×3 取均值）
+
+# ---------- 模型 ----------
+model:
+  cfg: models/mpdet26_abl_addfusion.yaml                  # MPDet26 结构（YOLO26-P2 + 运动分支 + 双主干 + MEM-Fusion）
+  weights: ''                               # 阶段内续训权重；Burn-in 留空
+  pretrain: yolo26n.pt                      # YOLO26 官方预训练权重（迁移到 RGB+IR 双主干）；留空则从零训练
+  freeze_backbone_epochs: 10                # Burn-in 前 N 个 epoch 冻结双主干，只训新增结构；0=不冻结
+  fusion_layers: [27, 28, 29]               # MEMFusion26 层索引（缓存 offset/w_modal/motion_guide）
+  optimizer: adamw                          # sgd / musgd / adamw（消融验证 adamw 才能收敛）
+
+# ---------- 三阶段训练 ----------
+stages:
+  burnin:
+    epochs: 50            # 阶段1：仅用标注数据全监督，得 Teacher_0
+    augment: weak         # Burn-in 用弱增强（强增广的随机擦除会整片覆盖微小目标）
+    lr0: 0.002            # AdamW 配方（消融验证：SGD 0.01 在本架构上无法收敛）
+  semi:
+    epochs: 150           # 阶段2：半监督主训练
+    lr0: 0.001            # AdamW 配方，约为 burnin 的一半
+    rampup_epochs: 20     # λ_u 前 20 epoch 从 0 ramp-up 到 1
+    refresh_mpg_every: 0  # 余晖+tracklet 已在 run_all.sh 阶段0 一次性施加（重复施加会叠加污染）
+    labeled_bs: 4         # batch 内 标注:无标注 = 1:3
+    unlabeled_bs: 12
+  finetune:
+    epochs: 30            # 阶段3：全量标注 + 高置信伪标签合并，低学习率收尾
+    lr0: 0.0002           # AdamW 配方收尾
+
+# ---------- 通用训练 ----------
+train:
+  workers: 4
+  batch_size: 16          # Burn-in / finetune 阶段的监督 batch
+  lrf: 0.01               # 线性学习率衰减终值比例
+  momentum: 0.937
+  weight_decay: 0.0005
+
+# ---------- Teacher-Student ----------
+ema:
+  decay: 0.999            # Teacher EMA 系数 α
+  tau: 2000               # EMA 预热（前期 decay 较小，随 updates 渐近 α）
+
+# ---------- MPG（离线预计算；训练时只读缓存） ----------
+mpg:
+  use_glow: false        # v2：预计算阶段关闭余晖
+  gmc_downsample: 2
+  gmc_tiles: 4            # 分块中值投票，防止相位相关锁定目标本身
+  blur_ksize: 5
+  blur_sigma: 1.5
+  centered_diff: true     # 以当前帧为中心的非因果差分（消除定位滞后）
+  min_area: 4             # 团块面积先验（像素），覆盖 <16x16 微小目标
+  max_area: 1024
+  min_aspect: 0.2
+  max_aspect: 5.0
+  morph_ksize: 3
+  close_ksize: 5
+  stat_k: 3.0             # 阈值 = max(Otsu, mean + stat_k*std, abs_floor)
+  abs_floor: 2.0
+  box_expand: 2.0         # 团块框外扩（像素），补偿差分欠覆盖
+  match_iou: 0.1          # 跨模态匹配 IoU 阈值（双路未逐帧配准，取宽松值）
+
+# ---------- 创新③：双阈值伪标签筛选 + 时序余晖 ----------
+pseudo:
+  tau_high: 0.6           # 高置信阈值
+  tau_low: 0.2            # 低置信阈值（运动背书捞回区间 [τ_low, τ_high]）
+  support_iou: 0.3        # 检测框与运动框的"运动支持"判定 IoU
+  suspect_weight: 0.3     # 规则 c：高置信但无运动支持的降权系数
+  use_mid_rescue: true    # 规则 b：中置信捞回开关（消融用）
+  use_cross_modal: true   # 跨模态一致性校验开关（消融用）
+  glow:
+    enabled: false         # 时序运动余晖开关（消融用）
+    K: 5                  # 余晖保留帧数
+    gamma: 0.8            # 衰减系数 s_m(t) = s_m(t0)·γ^(t−t0)
+    min_score: 0.05       # 余晖框最低可信度
+
+# ---------- 创新④：轨迹级滤波（可插拔） ----------
+tracklet:
+  enabled: false           # tracklet 滤波开关（消融用）
+  assoc_iou: 0.2          # 贪心关联 IoU 阈值
+  min_len: 3              # 保留的最短轨迹长度；孤立单帧伪框丢弃
+  max_gap: 5              # 允许的最大断帧间隔
+  interp_decay: 0.6       # 断帧线性插值补框的置信度衰减
+
+# ---------- 损失权重 ----------
+loss:
+  box: 7.5                # YOLO26 默认增益（ultralytics hyp 口径）
+  cls: 0.5
+  dfl: 1.5                # reg_max=1 时作用于 L1 回归项
+  lambda_temporal: 0.1    # λ_t：L_temporal 权重（tracklet 相邻帧中心平滑）
+  lam_field: 0.1          # MEM-Fusion L_field（视差监督）增益
+  lam_weight: 1.0         # MEM-Fusion L_weight（模态权重）增益
+  lam_motion: 0.5         # MEM-Fusion L_motion（运动引导）增益
+
+# ---------- 输出 ----------
+project: runs/abl_v2
+name: addfusion_s2

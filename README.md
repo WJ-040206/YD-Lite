@@ -1,0 +1,120 @@
+# YD-Lite: Sensitivity-Guided Lightweight Dual-Modal UAV Detection
+
+Official code for the paper **"YD-Lite: A Sensitivity-Guided Lightweight YOLO26n-based Detector for Dual-Modal Airborne Drone Detection"**.
+
+YD-Lite is a lightweight RGB-T (visible + thermal infrared) drone-to-drone detector designed from YOLO26n. A single layer-wise channel-zeroing **sensitivity probe** drives both
+
+1. **dependency-aware structural pruning** (which layers may lose channels, and how many), and
+2. **mixed-precision TensorRT quantization** (which layers must stay in FP16).
+
+## Headline results (TMRGBT-D2D, U2U split)
+
+| Model | Params | Size | Test AP50 |
+|---|---|---|---|
+| YOLO26n-based dual-modal baseline (FP32) | 6.07 M | – | 0.8839 |
+| YD-Lite pruned (Prune-M-rev, FP32 weights) | 4.26 M (−29.8%) | – | 0.9118 (+2.79 pts) |
+| YD-Lite FP16 TensorRT engine | 4.26 M | 15.5 MB | 0.9120 |
+| YD-Lite INT8-mix-A TensorRT engine (final) | 4.26 M | **14.6 MB** | **0.907 ± 0.005** (n = 3 full-set 868-frame builds) |
+| Pure INT8 (for reference — collapses) | 4.26 M | 16.4 MB | much lower, see paper |
+
+The INT8-mix-A engine keeps the probe-identified sensitive layers (P2 high-resolution blocks + detection head) in FP16 and quantizes the rest to INT8.
+
+Transferability of the probe → prune → quantize pipeline is additionally validated on YOLO26n / YOLOv8n / YOLO11n (single-modal hosts), on the independently collected AUBD dataset, and on the public DroneVehicle benchmark. See the paper for the full tables.
+
+## Repository layout
+
+```
+├── mpdet26/                  # Dual-modal YOLO26 model package
+│   ├── modules.py            #   InputSplitter / TriFrameMotion / MotionMamba26 / MEMFusion26 ...
+│   ├── parser.py             #   vendored ultralytics-8.4 parse_model + MPDet26Model
+│   ├── losses.py             #   WeightedE2ELoss / memfusion auxiliary loss
+│   ├── pretrain.py           #   pretrained-weight loading helpers
+│   └── teacher.py            #   EMA teacher + pseudo-label arbitration (U2U protocol)
+├── mpdet_utils/              # framework-independent utilities (datasets, motion pseudo-labels, loss)
+├── models/                   # architecture YAMLs (mpdet26.yaml is the YD-Lite host)
+├── configs/                  # training configs (mpdet26_v2.yaml is the main config; abl_* are ablations)
+├── train_mpdet26.py          # dual-modal semi-supervised training entry
+├── val_mpdet26.py            # evaluation entry
+├── precompute_motion_cache.py# motion-field cache for the U2U protocol
+├── split_u2u_temporal_flat.py# U2U temporal split generation
+├── lite/                     # ★ lightweighting pipeline (the paper's core contribution)
+│   ├── sensitivity.py        #   layer-wise channel-zeroing sensitivity probe
+│   ├── prune_probe.py        #   probe → per-layer safe-zone pruning ratios
+│   ├── prune_dryrun.py       #   dry-run of pruning structures
+│   ├── prune_finetune.py     #   dependency-aware pruning + fine-tune (structure assertion built in)
+│   ├── distill_kd.py         #   knowledge distillation ablation
+│   ├── int8_mixed.py         #   probe-guided mixed-precision TensorRT engine builder
+│   ├── export_bench.py       #   ONNX/TensorRT export + accuracy/latency benchmark
+│   ├── profile_baseline.py   #   baseline profiling
+│   ├── ctrl_final.py         #   final-model layer-selection control (probe vs. random)
+│   └── trt_prof.py           #   TensorRT engine profiling
+├── transfer/                 # transferability experiments (other hosts / datasets)
+│   ├── ft_v2.py              #   generic pruned-model fine-tune (module-object injection, ckpt=None)
+│   ├── quant_v2.py           #   generic mixed-precision quantization
+│   ├── collect_v2.py         #   metrics collection
+│   ├── prep_v4.py            #   comparison data preparation
+│   ├── v11_train.py / v11_probe.py / v11_prune_ft.py      # YOLO11n host
+│   ├── dv_train.py  / dv_probe.py  / dv_prune_ft.py       # DroneVehicle
+│   ├── ctrl_final.py / int8_mix_control.py / ctrl_ap5095_rebuild.py  # controls
+├── weights/
+│   ├── teacher_s0.pt         # dual-modal teacher (FP32, seed 0)
+│   ├── prune_M_rev_best.pt   # ★ final pruned model (Prune-M-rev, FP32)
+│   └── prune_M_rev.onnx      #   its ONNX export (input for TensorRT engines)
+└── requirements.txt
+```
+
+## Environment
+
+```bash
+pip install -r requirements.txt
+```
+
+Core: `torch>=2.2`, `ultralytics==8.4.118` (the parser is vendored for this version — upgrading ultralytics requires a regression check), TensorRT 10.x + `pycuda` for engine building/benchmarking. `mamba-ssm` is optional (CUDA only; the motion module falls back to a pure-convolution implementation without it).
+
+All TensorRT numbers in the paper were measured on a desktop GPU (see the paper for hardware); no airborne-device latency is claimed.
+
+## Data
+
+- **TMRGBT-D2D** (main benchmark): temporally misaligned drone-to-drone RGB-T detection dataset from [Hao et al., 2025]. The U2U semi-supervised split is generated by `split_u2u_temporal_flat.py`; motion caches by `precompute_motion_cache.py`.
+- **DroneVehicle** (cross-dataset): public benchmark, https://github.com/VisDrone/DroneVehicle — we use the RGB stream under the comparison protocol in `transfer/prep_v4.py`.
+- **AUBD** (cross-dataset): independently collected airborne RGB-T drone dataset; availability is described in the paper's Data Availability statement.
+
+After downloading, point the `root:` entries in `configs/*.yaml` and the `DATA`/`OUT` paths at the top of the `transfer/*.py` scripts to your local locations (all `/path/to/...` placeholders must be replaced).
+
+## Reproducing the main pipeline
+
+```bash
+# 0. Train / obtain the dual-modal baseline (or start from weights/teacher_s0.pt)
+python train_mpdet26.py --cfg configs/mpdet26_v2.yaml
+
+# 1. Sensitivity probe: layer-wise channel zeroing on the validation set
+python lite/sensitivity.py            # per-layer AP50 drop map
+python lite/prune_probe.py            # probe -> per-layer safe pruning ratios
+
+# 2. Dependency-aware structural pruning + fine-tune
+python lite/prune_finetune.py         # includes structure assertions (numel checks)
+
+# 3. Probe-guided mixed-precision TensorRT quantization
+python lite/int8_mixed.py             # builds INT8-mix-A engine (P2 blocks + head in FP16)
+
+# 4. Export + benchmark (accuracy / engine size / latency)
+python lite/export_bench.py
+python lite/trt_prof.py
+```
+
+Important implementation note: when fine-tuning a **pruned** model with Ultralytics, never pass the pruned weights via `pretrained=` (the trainer rebuilds an unpruned model from the YAML). Inject the pruned module object directly and set `model.ckpt = None` — see `transfer/ft_v2.py` for the canonical pattern. `lite/prune_finetune.py` asserts that the fine-tuned artifact's parameter count matches the pruned structure.
+
+## License
+
+This project builds on [Ultralytics](https://github.com/ultralytics/ultralytics) and is therefore released under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See `LICENSE`.
+
+## Citation
+
+```bibtex
+@article{ydlite2026,
+  title   = {YD-Lite: A Sensitivity-Guided Lightweight YOLO26n-based Detector for Dual-Modal Airborne Drone Detection},
+  author  = {Wang, Ji and others},
+  journal = {under review},
+  year    = {2026}
+}
+```
